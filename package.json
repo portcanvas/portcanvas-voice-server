@@ -1,0 +1,8 @@
+{
+  "name": "portcanvas-voice",
+  "version": "1.0.0",
+  "description": "Server di inoltro per voce, cosmetici ed emote di Portcanvas Client",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=18" }
+}
