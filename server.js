@@ -3,6 +3,7 @@
 // Il server NON registra ne' salva l'audio: lo inoltra agli altri giocatori della stessa stanza.
 const http = require('http');
 const crypto = require('crypto');
+const fs = require('fs');
 
 const PORT = process.env.PORT || 8080;
 const MAX_PER_ROOM = 32;
@@ -11,6 +12,30 @@ const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
 const rooms = new Map();   // nome stanza -> Set di client
 let nextId = 1;
+
+// ---- Social: utenti registrati, messaggi per chi e' offline (salvati in un file JSON)
+const DATA_FILE = process.env.DATA_FILE || './social.json';
+const MAX_MAILBOX = 100, MAX_AGE = 14 * 24 * 3600 * 1000, MAX_TEXT = 300;
+let users = {};      // nome -> { tok: hash del token, last: ultimo accesso }
+let mailbox = {};    // nome -> [ { from, k, m, ts } ]
+try { const d = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')); users = d.users || {}; mailbox = d.mailbox || {}; } catch {}
+let saveTimer = null;
+function save() {
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    try { fs.writeFileSync(DATA_FILE, JSON.stringify({ users, mailbox })); } catch {}
+  }, 2000);
+}
+const online = new Map();   // nome -> Set di client collegati
+const hashTok = t => crypto.createHash('sha256').update(t).digest('hex');
+function userList() {
+  return Object.keys(users).map(n => ({ n, on: online.has(n) ? 1 : 0, l: users[n].last || 0 }))
+    .sort((a, b) => b.on - a.on || b.l - a.l).slice(0, 300).map(u => ({ n: u.n, on: u.on }));
+}
+function cleanText(s) {
+  return String(s || '').replace(/[\u0000-\u001f\u007f"\\]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, MAX_TEXT);
+}
 
 const server = http.createServer((req, res) => {
   res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
@@ -58,6 +83,19 @@ server.on('upgrade', (req, socket) => {
     return;
   }
 
+  // identita': il primo che usa un nome lo registra con il suo token segreto
+  const tok = String(url.searchParams.get('tok') || '').replace(/[^0-9a-zA-Z]/g, '').slice(0, 40);
+  const rec = users[name];
+  if (rec && rec.tok && (!tok || rec.tok !== hashTok(tok))) {
+    socket.write('HTTP/1.1 409 Conflict\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+  if (!rec) users[name] = { tok: tok.length >= 16 ? hashTok(tok) : '', last: Date.now() };
+  else if (!rec.tok && tok.length >= 16) rec.tok = hashTok(tok);
+  users[name].last = Date.now();
+  save();
+
   const accept = crypto.createHash('sha1').update(key + GUID).digest('base64');
   socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + accept + '\r\n\r\n');
   socket.setNoDelay(true);
@@ -65,13 +103,23 @@ server.on('upgrade', (req, socket) => {
   const c = { id: nextId++ & 0xffff || 1, name, cos: 'none', socket, dead: false, buf: Buffer.alloc(0),
               alive: true, audioCount: 0, textCount: 0, tick: Date.now() };
   room.add(c);
+  if (!online.has(name)) online.set(name, new Set());
+  online.get(name).add(c);
   sendText(c, { t: 'welcome', id: c.id, room: roomName });
   broadcastList(room);
+  // messaggi arrivati mentre era offline
+  const box = (mailbox[name] || []).filter(x => Date.now() - x.ts < MAX_AGE);
+  for (const x of box) sendText(c, { t: 'dm', from: x.from, k: x.k, m: x.m, ts: x.ts, off: 1 });
+  if (mailbox[name]) { delete mailbox[name]; save(); }
+  sendText(c, { t: 'users', list: userList() });
 
   const close = () => {
     if (c.dead) return;
     c.dead = true;
     room.delete(c);
+    const os = online.get(name);
+    if (os) { os.delete(c); if (os.size === 0) online.delete(name); }
+    if (users[name]) { users[name].last = Date.now(); save(); }
     if (room.size === 0) rooms.delete(roomName); else broadcastList(room);
     socket.destroy();
   };
@@ -81,7 +129,7 @@ server.on('upgrade', (req, socket) => {
     if (opcode === 0x9) { socket.write(frame(0xA, payload)); return; }
     if (opcode === 0xA) { c.alive = true; return; }
     const now = Date.now();
-    if (now - c.tick > 1000) { c.tick = now; c.audioCount = 0; c.textCount = 0; }
+    if (now - c.tick > 1000) { c.tick = now; c.audioCount = 0; c.textCount = 0; c.dmCount = 0; }
 
     if (opcode === 0x2) {                          // audio: [1][dati...]
       if (payload.length < 2 || payload.length > 1 + 1280 || payload[0] !== 1) return;
@@ -93,6 +141,25 @@ server.on('upgrade', (req, socket) => {
       if (++c.textCount > 20) return;
       let m; try { m = JSON.parse(payload.toString()); } catch { return; }
       if (m.t === 'cos') { c.cos = clean(m.c, 16) || 'none'; broadcastList(room); }
+      else if (m.t === 'users') { sendText(c, { t: 'users', list: userList() }); }
+      else if (m.t === 'dm') {
+        if (++c.dmCount > 4) return;
+        const to = clean(m.to, 16);
+        const k = m.k === 'stk' ? 'stk' : 'txt';
+        const text = k === 'stk' ? (/^e\d{1,2}$/.test(String(m.m)) ? String(m.m) : '') : cleanText(m.m);
+        if (!to || !text) return;
+        if (!users[to]) { sendText(c, { t: 'dmack', to, ok: 0, why: 'unknown' }); return; }
+        const msg = { t: 'dm', from: name, k, m: text, ts: Date.now() };
+        const os = online.get(to);
+        if (os && os.size) { for (const o of os) sendText(o, msg); sendText(c, { t: 'dmack', to, ok: 1, q: 0 }); }
+        else {
+          const q = mailbox[to] || (mailbox[to] = []);
+          q.push({ from: name, k, m: text, ts: msg.ts });
+          while (q.length > MAX_MAILBOX) q.shift();
+          save();
+          sendText(c, { t: 'dmack', to, ok: 1, q: 1 });
+        }
+      }
       else if (m.t === 'emote') { const e = clean(m.e, 16); if (e) for (const o of room) sendText(o, { t: 'emote', id: c.id, e }); }
     }
   }
