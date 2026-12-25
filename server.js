@@ -101,7 +101,7 @@ server.on('upgrade', (req, socket) => {
   socket.setNoDelay(true);
 
   const c = { id: nextId++ & 0xffff || 1, name, cos: 'none', socket, dead: false, buf: Buffer.alloc(0),
-              alive: true, audioCount: 0, textCount: 0, tick: Date.now() };
+              alive: true, audioCount: 0, textCount: 0, dmCount: 0, markCount: 0, tick: Date.now() };
   room.add(c);
   if (!online.has(name)) online.set(name, new Set());
   online.get(name).add(c);
@@ -129,7 +129,7 @@ server.on('upgrade', (req, socket) => {
     if (opcode === 0x9) { socket.write(frame(0xA, payload)); return; }
     if (opcode === 0xA) { c.alive = true; return; }
     const now = Date.now();
-    if (now - c.tick > 1000) { c.tick = now; c.audioCount = 0; c.textCount = 0; c.dmCount = 0; }
+    if (now - c.tick > 1000) { c.tick = now; c.audioCount = 0; c.textCount = 0; c.dmCount = 0; c.markCount = 0; }
 
     if (opcode === 0x2) {                          // audio: [1][dati...]
       if (payload.length < 2 || payload.length > 1 + 1280 || payload[0] !== 1) return;
@@ -159,6 +159,20 @@ server.on('upgrade', (req, socket) => {
           save();
           sendText(c, { t: 'dmack', to, ok: 1, q: 1 });
         }
+      }
+      else if (m.t === 'pos') {                     // posizione condivisa con la stanza (radar amici)
+        const x = Number(m.x), y = Number(m.y), z = Number(m.z), d = Number(m.d) | 0;
+        if (![x, y, z].every(Number.isFinite) || Math.abs(x) > 3e7 || Math.abs(z) > 3e7 || Math.abs(y) > 1e4) return;
+        const out = { t: 'pos', id: c.id, x: Math.round(x * 10) / 10, y: Math.round(y * 10) / 10, z: Math.round(z * 10) / 10, d: d >= 0 && d <= 2 ? d : 0 };
+        for (const o of room) if (o !== c) sendText(o, out);
+      }
+      else if (m.t === 'nopos') { for (const o of room) if (o !== c) sendText(o, { t: 'nopos', id: c.id }); }
+      else if (m.t === 'mark') {                    // ping condiviso
+        if (++c.markCount > 3) return;
+        const x = Number(m.x), z = Number(m.z), d = Number(m.d) | 0;
+        if (![x, z].every(Number.isFinite) || Math.abs(x) > 3e7 || Math.abs(z) > 3e7) return;
+        const out = { t: 'mark', id: c.id, x: Math.round(x), z: Math.round(z), d: d >= 0 && d <= 2 ? d : 0 };
+        for (const o of room) if (o !== c) sendText(o, out);
       }
       else if (m.t === 'emote') { const e = clean(m.e, 16); if (e) for (const o of room) sendText(o, { t: 'emote', id: c.id, e }); }
     }
